@@ -97,18 +97,34 @@ MYMEMORY_LOCALES = {
 
 def translate_to_egyptian(text: str, source: str) -> str:
     # Free translation endpoints rate-limit shared IPs, so try Google
-    # first, then MyMemory (which can target Egyptian Arabic directly).
-    try:
-        translated = GoogleTranslator(source=source or "auto", target="ar").translate(text)
-        if translated:
-            return egyptianize(translated)
-    except Exception:
-        pass
+    # (twice, with a pause), then MyMemory (which can target Egyptian
+    # Arabic directly). MyMemory caps requests at ~500 chars, so long
+    # chunks go sentence by sentence there.
+    import time
+
+    for attempt in range(2):
+        try:
+            translated = GoogleTranslator(
+                source=source or "auto", target="ar").translate(text)
+            if translated:
+                return egyptianize(translated)
+        except Exception:
+            if attempt == 0:
+                time.sleep(2)
     locale = MYMEMORY_LOCALES.get(source)
     if locale:
-        translated = MyMemoryTranslator(source=locale, target="ar-EG").translate(text)
-        if translated and "MYMEMORY WARNING" not in translated:
-            return egyptianize(translated)
+        parts = [text] if len(text) <= 450 else re.split(r"(?<=[.!؟?])\s+", text)
+        out = []
+        for part in parts:
+            if not part.strip():
+                continue
+            translated = MyMemoryTranslator(
+                source=locale, target="ar-EG").translate(part[:450])
+            if not translated or "MYMEMORY WARNING" in translated:
+                break
+            out.append(translated)
+        if out:
+            return egyptianize(" ".join(out))
     raise RuntimeError("translation service is busy, try again in a few minutes")
 
 
@@ -123,8 +139,14 @@ def fetch_video(url: str, dest_dir: Path) -> Path:
     out = dest_dir / "source.%(ext)s"
     run([
         "yt-dlp", "--no-playlist",
+        # Some sites (Facebook especially) refuse yt-dlp's default
+        # user-agent from datacenter IPs; a browser UA gets through.
+        "--user-agent",
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
         "--download-sections", f"*0-{MAX_SECONDS}",
-        "-f", "best[height<=720]/best",
+        # Cap width too: vertical videos are 1080 wide at 720p height.
+        "-f", "best[width<=720][height<=1280]/best[height<=720]/best",
         "-o", str(out), "--", url,
     ])
     files = [p for p in dest_dir.glob("source.*") if p.suffix != ".part"]
@@ -147,11 +169,19 @@ def transcribe(video: Path, language: str | None) -> tuple[list[dict], str]:
 
 
 async def speak(text: str, voice: str, out: Path) -> None:
+    # Verify each attempt actually produced audio: both services can
+    # fail quietly and leave an empty file, which used to surface as
+    # silent stretches in the dubbed video.
     try:
         await edge_tts.Communicate(text, voice).save(str(out))
+        if out.exists() and out.stat().st_size > 0:
+            return
     except Exception:
-        # Fallback Arabic voice if the ar-EG service is unreachable.
-        gTTS(text, lang="ar").save(str(out))
+        pass
+    # Fallback Arabic voice if the ar-EG service is unreachable.
+    gTTS(text, lang="ar").save(str(out))
+    if not out.exists() or out.stat().st_size == 0:
+        raise RuntimeError("voice service is busy, try again in a few minutes")
 
 
 def duration_of(path: Path) -> float:
@@ -159,6 +189,25 @@ def duration_of(path: Path) -> float:
         ["ffprobe", "-v", "error", "-show_entries", "format=duration",
          "-of", "csv=p=0", str(path)], capture_output=True, text=True)
     return float(proc.stdout.strip() or 0)
+
+
+def group_segments(segments: list[dict]) -> list[dict]:
+    """Merge whisper's short fragments into natural spoken chunks.
+
+    Speaking fragment by fragment sounds choppy; grouping neighbours
+    separated by a short pause (up to ~12s / 180 chars per chunk) is
+    what made the hand-made sample sound natural.
+    """
+    groups: list[dict] = []
+    for seg in segments:
+        if (groups and seg["start"] - groups[-1]["end"] < 0.4
+                and seg["end"] - groups[-1]["start"] <= 12
+                and len(groups[-1]["text"]) + len(seg["text"]) <= 180):
+            groups[-1]["end"] = seg["end"]
+            groups[-1]["text"] += " " + seg["text"]
+        else:
+            groups.append(dict(seg))
+    return groups
 
 
 def srt_time(seconds: float) -> str:
@@ -186,6 +235,7 @@ def dub(job_id: str, url: str | None, upload: Path | None,
 
             job["status"] = "dubbing"
             voice = VOICES.get(voice_key, VOICES["female"])
+            segments = group_segments(segments)
             clips, srt_lines = [], []
             for i, seg in enumerate(segments):
                 arabic = translate_to_egyptian(seg["text"], detected)
@@ -199,12 +249,20 @@ def dub(job_id: str, url: str | None, upload: Path | None,
 
             job["status"] = "mixing"
             inputs, filters, labels = ["-i", str(video)], ["[0:a]volume=0.07[bg]"], ["[bg]"]
+            cursor = 0.0  # when the previous dubbed clip finishes
             for i, (start, end, clip) in enumerate(clips, start=1):
                 inputs += ["-i", str(clip)]
                 slot = max(end - start, 0.5)
-                speed = min(max(duration_of(clip) / slot, 1.0), 1.35)
+                # Natural pace matters more than exact lip timing:
+                # cap speed-up at 1.15x (faster sounded rushed and was
+                # rejected) and let a clip run into the next pause,
+                # delaying the following clip instead of overlapping.
+                clip_len = duration_of(clip)
+                speed = min(max(clip_len / slot, 1.0), 1.15)
+                place = max(start, cursor)
+                cursor = place + clip_len / speed
                 filters.append(
-                    f"[{i}:a]atempo={speed:.2f},adelay={int(start * 1000)}:all=1[a{i}]")
+                    f"[{i}:a]atempo={speed:.2f},adelay={int(place * 1000)}:all=1[a{i}]")
                 labels.append(f"[a{i}]")
             filters.append(
                 "".join(labels)
