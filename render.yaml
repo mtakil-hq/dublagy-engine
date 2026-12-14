@@ -1,0 +1,10 @@
+services:
+  - type: web
+    name: dublagy-engine
+    runtime: docker
+    plan: free
+    envVars:
+      - key: MAX_SECONDS
+        value: "180"
+      - key: WHISPER_MODEL
+        value: base
