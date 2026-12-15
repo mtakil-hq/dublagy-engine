@@ -2,7 +2,8 @@ fastapi
 uvicorn[standard]
 python-multipart
 yt-dlp
-faster-whisper
+faster-whisper==1.1.1
+av==14.2.0
 deep-translator
 edge-tts
 gTTS
