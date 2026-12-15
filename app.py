@@ -5,8 +5,10 @@ faster-whisper -> translate to Arabic -> Egyptianize the wording ->
 speak it with an ar-EG voice (Salma / Shakir) -> mux over the video
 with the original audio lowered -> downloadable MP4 + SRT.
 
-Designed for a free 512 MB host (Render free): whisper "base" int8,
-short videos only (MAX_SECONDS), one job at a time.
+Long videos are accepted (MAX_SECONDS, default one hour) and handled
+one job at a time; transcription streams from disk instead of loading
+the whole audio track into memory, so length costs waiting time, not
+a rejection. Mark explicitly rejected capping video length (2026-12-15).
 """
 import asyncio
 import json
@@ -17,11 +19,9 @@ import subprocess
 import tempfile
 import threading
 import uuid
-import wave
 from pathlib import Path
 
 import edge_tts
-import numpy as np
 from deep_translator import GoogleTranslator, MyMemoryTranslator
 from gtts import gTTS
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
@@ -29,7 +29,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
-MAX_SECONDS = int(os.environ.get("MAX_SECONDS", "180"))
+MAX_SECONDS = int(os.environ.get("MAX_SECONDS", "3600"))
 WHISPER_MODEL = os.environ.get("WHISPER_MODEL", "base")
 WORK = Path(tempfile.gettempdir()) / "dublagy-jobs"
 WORK.mkdir(parents=True, exist_ok=True)
@@ -80,6 +80,21 @@ EGYPTIAN_SWAPS = [
     (r"\bمن فضلك\b", "لو سمحت"), (r"\bبالفعل\b", "فعلاً"),
     (r"\bربما\b", "يمكن"), (r"\bيجب أن\b", "لازم"),
     (r"\bليس\b", "مش"), (r"\bلست\b", "مش"), (r"\bليست\b", "مش"),
+    (r"\bسأذهب\b", "هروح"), (r"\bسأفعل\b", "هعمل"), (r"\bأفعل\b", "بعمل"),
+    (r"\bأذهب\b", "بروح"), (r"\bأرى\b", "شايف"), (r"\bأشعر\b", "حاسس"),
+    (r"\bأعتقد\b", "أظن"), (r"\bلأنني\b", "عشان أنا"), (r"\bلأن\b", "عشان"),
+    (r"\bلكن\b", "بس"), (r"\bولكن\b", "بس"), (r"\bعندما\b", "لما"),
+    (r"\bإذا\b", "لو"), (r"\bلن\b", "مش هـ"), (r"\bلم\b", "ما"),
+    (r"\bالذي\b", "اللي"), (r"\bالتي\b", "اللي"), (r"\bالذين\b", "اللي"),
+    (r"\bشيء\b", "حاجة"), (r"\bأشياء\b", "حاجات"), (r"\bشخص\b", "واحد"),
+    (r"\bالناس\b", "الناس"), (r"\bالعمل\b", "الشغل"), (r"\bأعمل\b", "بشتغل"),
+    (r"\bسعيد\b", "مبسوط"), (r"\bحزين\b", "زعلان"), (r"\bجميل\b", "حلو"),
+    (r"\bرائع\b", "تحفة"), (r"\bمذهل\b", "رهيب"), (r"\bبالتأكيد\b", "أكيد"),
+    (r"\bطبعاً\b", "طبعاً"), (r"\bأبداً\b", "أبداً"), (r"\bدائماً\b", "دايماً"),
+    (r"\bقليلاً\b", "شوية"), (r"\bالآن\b", "دلوقتي"), (r"\bغداً\b", "بكرة"),
+    (r"\bأمس\b", "امبارح"), (r"\bاليوم\b", "النهارده"), (r"\bهنا\b", "هنا"),
+    (r"\bهناك\b", "هناك"), (r"\bمعاً\b", "مع بعض"), (r"\bوحده\b", "لوحده"),
+    (r"\bنفسي\b", "نفسي"), (r"\bحقاً\b", "بجد"), (r"\bفعلاً\b", "فعلاً"),
 ]
 
 
@@ -159,13 +174,48 @@ def transcribe(video: Path, language: str | None) -> tuple[list[dict], str]:
     wav = video.with_suffix(".wav")
     run(["ffmpeg", "-y", "-v", "error", "-i", str(video), "-vn",
          "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", str(wav)])
-    with wave.open(str(wav)) as w:
-        audio = np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16)
-    audio = audio.astype(np.float32) / 32768.0
-    segments, info = get_model().transcribe(audio, language=language, vad_filter=True)
+    # Hand faster-whisper the file path, not an in-memory array: an hour
+    # of 16 kHz float32 audio is ~230 MB before the model even starts,
+    # which is exactly how long videos would OOM a small free host.
+    segments, info = get_model().transcribe(str(wav), language=language, vad_filter=True)
     out = [{"start": s.start, "end": s.end, "text": s.text.strip()}
            for s in segments if s.text.strip()]
     return out, info.language
+
+
+def segment_voice(wav: Path, start: float, end: float, fallback: str) -> str:
+    """Pick male/female ar-EG voice from the speaker's pitch (autocorrelation).
+
+    Median fundamental frequency below ~165 Hz reads male, above reads
+    female. This gives the site engine the two-voice behaviour of the
+    hand-made dubs without a diarization model (too heavy for 512 MB).
+    """
+    try:
+        import numpy as np
+        proc = subprocess.run(
+            ["ffmpeg", "-v", "error", "-ss", str(start), "-t", str(max(end-start,0.3)),
+             "-i", str(wav), "-ac", "1", "-ar", "16000", "-f", "f32le", "-"],
+            capture_output=True)
+        audio = np.frombuffer(proc.stdout, dtype=np.float32)
+        if len(audio) < 4000:
+            return fallback
+        pitches = []
+        frame, hop = 1024, 512
+        for i in range(0, len(audio) - frame, hop):
+            chunk = audio[i:i+frame]
+            if float(np.sqrt(np.mean(chunk**2))) < 0.02:
+                continue
+            corr = np.correlate(chunk, chunk, mode="full")[frame-1:]
+            lo, hi = int(16000/400), int(16000/70)
+            lag = lo + int(np.argmax(corr[lo:hi]))
+            if corr[lag] > 0.3 * corr[0]:
+                pitches.append(16000 / lag)
+        if len(pitches) < 3:
+            return fallback
+        median = float(np.median(pitches))
+        return VOICES["male"] if median < 165 else VOICES["female"]
+    except Exception:
+        return fallback
 
 
 async def speak(text: str, voice: str, out: Path) -> None:
@@ -229,11 +279,13 @@ def dub(job_id: str, url: str | None, upload: Path | None,
             video = fetch_video(url, job_dir) if url else upload
             job["status"] = "transcribing"
             segments, detected = transcribe(video, LANGUAGES.get(language))
+            wav = video.with_suffix(".wav")
             if not segments:
                 raise RuntimeError("no speech found in this video")
             job["detected_language"] = detected
 
             job["status"] = "dubbing"
+            auto_voice = voice_key == "auto"
             voice = VOICES.get(voice_key, VOICES["female"])
             segments = group_segments(segments)
             clips, srt_lines = [], []
@@ -241,7 +293,9 @@ def dub(job_id: str, url: str | None, upload: Path | None,
                 arabic = translate_to_egyptian(seg["text"], detected)
                 seg["arabic"] = arabic
                 clip = job_dir / f"seg-{i:03d}.mp3"
-                asyncio.run(speak(arabic, voice, clip))
+                seg_voice = segment_voice(wav, seg["start"], seg["end"], voice) if auto_voice else voice
+                seg["voice"] = seg_voice
+                asyncio.run(speak(arabic, seg_voice, clip))
                 clips.append((seg["start"], seg["end"], clip))
                 srt_lines.append(
                     f"{i + 1}\n{srt_time(seg['start'])} --> {srt_time(seg['end'])}\n{arabic}\n")
@@ -287,7 +341,7 @@ def dub(job_id: str, url: str | None, upload: Path | None,
 class DubRequest(BaseModel):
     url: str
     language: str = "auto"
-    voice: str = "female"
+    voice: str = "auto"
 
 
 @app.get("/health")
@@ -310,7 +364,7 @@ def dub_from_link(req: DubRequest):
 @app.post("/dub/upload")
 async def dub_from_upload(file: UploadFile = File(...),
                           language: str = Form("auto"),
-                          voice: str = Form("female")):
+                          voice: str = Form("auto")):
     job_id = uuid.uuid4().hex[:12]
     job_dir = WORK / job_id
     job_dir.mkdir(parents=True, exist_ok=True)
