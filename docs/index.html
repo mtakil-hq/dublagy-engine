@@ -1,0 +1,166 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>دوبلاجي — دبلج أي فيديو بالمصري</title>
+<style>
+  :root{--bg:#0f1220;--card:#1a1f36;--ink:#f4f1e8;--muted:#b9b4a5;--accent:#ffb340;--accent2:#ff6b4a;--ok:#3ddc97;--err:#ff7a7a}
+  *{box-sizing:border-box} body{margin:0;font-family:system-ui,-apple-system,"Segoe UI",Tahoma,Arial,sans-serif;background:radial-gradient(1000px 500px at 80% -10%,#2a2f55,var(--bg));color:var(--ink);min-height:100vh}
+  main{max-width:680px;margin:0 auto;padding:32px 18px 56px}
+  h1{font-size:44px;margin:8px 0 4px} h1 span{color:var(--accent)}
+  .tag{color:var(--muted);margin:0 0 24px;font-size:17px;line-height:1.7}
+  .card{background:var(--card);border:1px solid #2c3358;border-radius:18px;padding:20px;box-shadow:0 18px 40px rgba(0,0,0,.35)}
+  label{display:block;font-weight:700;margin:14px 0 6px}
+  input[type=url],select{width:100%;padding:13px 14px;border-radius:12px;border:1px solid #39406e;background:#12162b;color:var(--ink);font-size:16px}
+  .row{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+  @media(max-width:520px){.row{grid-template-columns:1fr}}
+  button{width:100%;margin-top:20px;padding:15px;border:0;border-radius:12px;font-size:18px;font-weight:800;cursor:pointer;color:#22160a;background:linear-gradient(135deg,var(--accent),var(--accent2))}
+  button:disabled{opacity:.55;cursor:wait}
+  .alt{margin-top:16px;color:var(--muted);font-size:14px}
+  .alt input{margin-top:8px;color:var(--ink)}
+  #status{margin-top:18px;line-height:1.8;display:none}
+  .bar{height:8px;background:#12162b;border-radius:99px;overflow:hidden;margin-top:8px}
+  .bar i{display:block;height:100%;width:8%;background:linear-gradient(90deg,var(--accent),var(--accent2));transition:width .6s}
+  video{width:100%;border-radius:14px;margin-top:16px;display:none;background:#000}
+  .downloads{display:none;gap:10px;margin-top:14px}
+  .downloads a{flex:1;text-align:center;padding:13px;border-radius:12px;text-decoration:none;font-weight:800;background:var(--ok);color:#06251a}
+  .downloads a.sub{background:#2c3358;color:var(--ink)}
+  .note{color:var(--muted);font-size:13.5px;line-height:1.8;margin-top:18px}
+  .err{color:var(--err)}
+</style>
+</head>
+<body>
+<main>
+  <h1>🎬 دوبلاج<span>ي</span></h1>
+  <p class="tag">حط لينك فيديو إسباني أو إيطالي أو فلبيني أو إنجليزي، وهنرجّعهولك مدبلج بالمصري بصوت طبيعي، جاهز للتنزيل مع الترجمة.</p>
+
+  <section class="card">
+    <label for="url">لينك الفيديو</label>
+    <input id="url" type="url" dir="ltr" placeholder="https://…" autocomplete="off">
+
+    <div class="row">
+      <div>
+        <label for="lang">لغة الفيديو</label>
+        <select id="lang">
+          <option value="auto">اكتشفها لوحدك</option>
+          <option value="es">إسباني</option>
+          <option value="it">إيطالي</option>
+          <option value="tl">فلبيني</option>
+          <option value="en">إنجليزي</option>
+          <option value="fr">فرنساوي</option>
+          <option value="de">ألماني</option>
+          <option value="pt">برتغالي</option>
+        </select>
+      </div>
+      <div>
+        <label for="voice">صوت الدبلجة</label>
+        <select id="voice">
+          <option value="female">ست مصرية (سلمى)</option>
+          <option value="male">راجل مصري (شاكر)</option>
+        </select>
+      </div>
+    </div>
+
+    <button id="go">دبلج بالمصري 🇪🇬</button>
+
+    <div class="alt">
+      اللينك مش شغال؟ ارفع الفيديو بنفسك:
+      <input id="file" type="file" accept="video/*">
+    </div>
+
+    <div id="status"><span id="statusText"></span><div class="bar"><i id="barFill"></i></div></div>
+    <video id="player" controls playsinline></video>
+    <div class="downloads" id="downloads">
+      <a id="dlVideo" href="#" download="dublagy.mp4">⬇️ نزّل الفيديو المدبلج</a>
+      <a id="dlSub" class="sub" href="#" download="dublagy.srt">⬇️ ملف الترجمة</a>
+    </div>
+  </section>
+
+  <p class="note">في النسخة المجانية الفيديو لحد ٣ دقايق، والدبلجة بتاخد شوية وقت على حسب طول الفيديو. أول طلب بعد فترة سكون ممكن يستنى ثواني زيادة على ما المحرك يصحى.</p>
+</main>
+
+<script>
+// عنوان محرك الدبلجة — يتحط هنا بعد نشر المحرك على Railway.
+// ممكن كمان يتجرب من غير تعديل الكود: ?engine=https://example.up.railway.app
+const ENGINE = (new URLSearchParams(location.search).get("engine")
+  || localStorage.getItem("dublagy-engine")
+  || "https://dublagy-engine-production.up.railway.app").replace(/\/$/, "");
+
+const $ = id => document.getElementById(id);
+const STEPS = {
+  queued:      ["في الطابور…", 10],
+  fetching:    ["بنجيب الفيديو من اللينك…", 25],
+  transcribing:["بنسمع الكلام ونكتبه…", 45],
+  dubbing:     ["بنترجم للمصري وبنسجّل الصوت…", 70],
+  mixing:      ["بنركّب الصوت على الفيديو…", 90],
+  done:        ["خلصنا! 🎉", 100],
+};
+let timer = null;
+
+function showStatus(text, pct, isError) {
+  $("status").style.display = "block";
+  $("statusText").textContent = text;
+  $("statusText").className = isError ? "err" : "";
+  $("barFill").style.width = pct + "%";
+}
+function fail(msg) {
+  clearInterval(timer);
+  $("go").disabled = false;
+  showStatus("حصلت مشكلة: " + msg, 100, true);
+}
+async function poll(jobId) {
+  const r = await fetch(`${ENGINE}/jobs/${jobId}`);
+  if (!r.ok) throw new Error("المحرك مش بيرد");
+  const job = await r.json();
+  if (job.status === "error") return fail(job.error || "الدبلجة فشلت، جرّب لينك تاني");
+  const [text, pct] = STEPS[job.status] || ["شغالين…", 50];
+  showStatus(text, pct);
+  if (job.status === "done") {
+    clearInterval(timer);
+    $("go").disabled = false;
+    $("player").src = `${ENGINE}/jobs/${jobId}/video`;
+    $("player").style.display = "block";
+    $("dlVideo").href = `${ENGINE}/jobs/${jobId}/video`;
+    $("dlSub").href = `${ENGINE}/jobs/${jobId}/subtitles`;
+    $("downloads").style.display = "flex";
+  }
+}
+async function start() {
+  if (ENGINE.includes("ENGINE_URL_HERE"))
+    return fail("المحرك لسه ما اتنشرش — الصفحة دي جاهزة ومستنية عنوانه بس.");
+  const url = $("url").value.trim();
+  const file = $("file").files[0];
+  if (!url && !file) return fail("حط لينك الفيديو الأول، أو ارفع ملف.");
+  $("go").disabled = true;
+  $("player").style.display = "none";
+  $("downloads").style.display = "none";
+  showStatus("بنبدأ…", 5);
+  try {
+    let r;
+    if (file && !url) {
+      const fd = new FormData();
+      fd.append("file", file);
+      fd.append("language", $("lang").value);
+      fd.append("voice", $("voice").value);
+      r = await fetch(`${ENGINE}/dub/upload`, { method: "POST", body: fd });
+    } else {
+      r = await fetch(`${ENGINE}/dub`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ url, language: $("lang").value, voice: $("voice").value }),
+      });
+    }
+    if (!r.ok) throw new Error("المحرك رفض الطلب (" + r.status + ")");
+    const { job_id } = await r.json();
+    timer = setInterval(() => poll(job_id).catch(e => fail(e.message)), 3000);
+    poll(job_id).catch(e => fail(e.message));
+  } catch (e) {
+    fail(e.message.includes("fetch") ? "مش عارفين نوصل للمحرك، استنى ثواني وجرّب تاني" : e.message);
+  }
+}
+$("go").addEventListener("click", start);
+$("url").addEventListener("keydown", e => { if (e.key === "Enter") start(); });
+</script>
+</body>
+</html>
