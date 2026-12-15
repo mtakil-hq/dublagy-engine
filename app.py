@@ -241,7 +241,7 @@ def duration_of(path: Path) -> float:
     return float(proc.stdout.strip() or 0)
 
 
-def group_segments(segments: list[dict]) -> list[dict]:
+def group_segments(segments: list[dict], max_len: float = 12, max_chars: int = 180) -> list[dict]:
     """Merge whisper's short fragments into natural spoken chunks.
 
     Speaking fragment by fragment sounds choppy; grouping neighbours
@@ -251,8 +251,8 @@ def group_segments(segments: list[dict]) -> list[dict]:
     groups: list[dict] = []
     for seg in segments:
         if (groups and seg["start"] - groups[-1]["end"] < 0.4
-                and seg["end"] - groups[-1]["start"] <= 12
-                and len(groups[-1]["text"]) + len(seg["text"]) <= 180):
+                and seg["end"] - groups[-1]["start"] <= max_len
+                and len(groups[-1]["text"]) + len(seg["text"]) <= max_chars):
             groups[-1]["end"] = seg["end"]
             groups[-1]["text"] += " " + seg["text"]
         else:
@@ -287,7 +287,7 @@ def dub(job_id: str, url: str | None, upload: Path | None,
             job["status"] = "dubbing"
             auto_voice = voice_key == "auto"
             voice = VOICES.get(voice_key, VOICES["female"])
-            segments = group_segments(segments)
+            segments = group_segments(segments, 5, 90) if auto_voice else group_segments(segments)
             clips, srt_lines = [], []
             for i, seg in enumerate(segments):
                 arabic = translate_to_egyptian(seg["text"], detected)
